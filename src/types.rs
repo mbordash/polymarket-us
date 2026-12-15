@@ -351,13 +351,12 @@ pub struct MarketSide {
 
 /// Body of `POST /v1/orders` (the documented `CreateOrderRequest`).
 ///
-/// Before 0.11 this sent `symbol`, `outcomeSide: "LONG"`, `post_only` and
-/// `expires_at`, none of which the gateway reads: every order was refused with
-/// `Market not found`. The wire form here was checked against the live API on
-/// 2026-12-15 (an order placed, read back and canceled).
+/// The wire form here was checked against the live API on 2026-12-15 (an order
+/// placed, read back and canceled).
 ///
 /// The side travels as a single [`OrderIntent`], which names both the action
-/// and the outcome; [`OrderIntent::new`] builds one from the two halves.
+/// and the outcome; [`OrderIntent::new`] builds one from the two halves. The
+/// price is always the YES price; see [`Self::price`].
 #[derive(Debug, Clone, Serialize)]
 pub struct PlaceOrderRequest {
     /// The market's slug.
@@ -366,7 +365,10 @@ pub struct PlaceOrderRequest {
     pub intent: OrderIntent,
     #[serde(rename = "type")]
     pub order_type: OrderType,
-    /// Limit price per contract.
+    /// Limit price per contract, **always on the YES side**, for NO orders too:
+    /// to buy NO at $0.40, send `0.60` with [`OrderIntent::BuyShort`] (the
+    /// venue keeps one YES book; buying NO is selling YES). Checked live: a
+    /// `BuyShort` at `0.99` rested as a YES offer above a 0.97 bid.
     pub price: Money,
     /// Contracts. Fractional only on markets whose minimum trade size is below 1.
     pub quantity: f64,
@@ -442,61 +444,127 @@ pub struct Money {
 /// [`OrdersClient::retrieve`](crate::resources::OrdersClient::retrieve), from
 /// the private order stream, or from `executions` when the request set
 /// `synchronous_execution`.
-///
-/// Before 0.11 this type required an `order_id` field the gateway never sends,
-/// so a reply to an order the exchange had accepted failed to parse, and its
-/// `filled_quantity` defaulted to zero.
 #[derive(Debug, Clone, Deserialize)]
 #[non_exhaustive]
 pub struct PlaceOrderResponse {
     /// Exchange-assigned order id. Required: an acknowledgement without one is
     /// an error, never an empty id.
     pub id: String,
-    /// The order's executions so far; empty unless `synchronous_execution` was set.
+    /// The order's executions so far, as sent; empty unless
+    /// `synchronous_execution` was set. Kept as raw JSON because a synchronous
+    /// reply has not been captured, so an execution shaped differently from
+    /// the stream's never turns an accepted order into a parse error. Read
+    /// them typed with [`PlaceOrderResponse::parsed_executions`].
     #[serde(default)]
-    pub executions: Vec<Execution>,
+    pub executions: Vec<serde_json::Value>,
     /// Sent by the live gateway, not in the documented schema.
     #[serde(default)]
     pub pending: Option<bool>,
 }
 
-/// One execution report, as documented (`Execution`). Not yet observed live by
-/// this crate, so every field is optional and enums are kept as strings.
+impl PlaceOrderResponse {
+    /// The reply's executions read as [`Execution`]s, one result per entry, so
+    /// an entry that does not match the stream's shape is an error for that
+    /// entry alone.
+    pub fn parsed_executions(&self) -> Vec<Result<Execution, serde_json::Error>> {
+        self.executions
+            .iter()
+            .map(|e| serde_json::from_value(e.clone()))
+            .collect()
+    }
+}
+
+/// What an execution report records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ExecutionType {
+    #[serde(rename = "EXECUTION_TYPE_NEW")]
+    New,
+    #[serde(rename = "EXECUTION_TYPE_PARTIAL_FILL")]
+    PartialFill,
+    #[serde(rename = "EXECUTION_TYPE_FILL")]
+    Fill,
+    #[serde(rename = "EXECUTION_TYPE_CANCELED")]
+    Canceled,
+    #[serde(rename = "EXECUTION_TYPE_REPLACE")]
+    Replace,
+    #[serde(rename = "EXECUTION_TYPE_REJECTED")]
+    Rejected,
+    #[serde(rename = "EXECUTION_TYPE_EXPIRED")]
+    Expired,
+    #[serde(rename = "EXECUTION_TYPE_DONE_FOR_DAY")]
+    DoneForDay,
+    /// A type this crate does not know yet.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ExecutionType {
+    /// Whether this report is a trade (partial or full fill).
+    pub fn is_fill(self) -> bool {
+        matches!(self, Self::PartialFill | Self::Fill)
+    }
+}
+
+/// One execution report: an order event, carrying the order as of the event.
+///
+/// The shape of `orderSubscriptionUpdate.execution` on the private stream and
+/// of [`PlaceOrderResponse::executions`]. Shaped from captured stream messages
+/// (2026-12-15, `tests/fixtures/stream_order_*.json`). Every report carries
+/// `orderRejectReason` (`ORD_REJECT_REASON_EXCHANGE_OPTION` on accepted
+/// orders too), so a rejection is read from `execution_type`, not from it.
 #[derive(Debug, Clone, Deserialize)]
 #[non_exhaustive]
 pub struct Execution {
     #[serde(default)]
     pub id: String,
-    /// The order as of this execution.
-    #[serde(default)]
-    pub order: Option<serde_json::Value>,
-    /// Contracts filled by this execution, as a decimal string.
-    #[serde(default, rename = "lastShares")]
-    pub last_shares: Option<String>,
+    #[serde(rename = "type")]
+    pub execution_type: ExecutionType,
+    /// The order as of this event: state, cumulative and remaining quantities.
+    pub order: Order,
+    /// Contracts traded by this report; zero unless it is a fill. Fractional
+    /// fills occur (a 1-contract order has filled as 0.1 then 0.9).
+    #[serde(default, rename = "lastShares", deserialize_with = "optional_number")]
+    pub last_shares: Option<f64>,
+    /// Price of this fill, on the YES side like every order price: a NO buy
+    /// at $0.03 fills at `0.97`.
     #[serde(default, rename = "lastPx")]
     pub last_px: Option<Money>,
-    /// `EXECUTION_TYPE_*`, e.g. `EXECUTION_TYPE_FILL`.
-    #[serde(default, rename = "type")]
-    pub execution_type: Option<String>,
-    #[serde(default)]
-    pub text: Option<String>,
-    #[serde(default, rename = "orderRejectReason")]
-    pub order_reject_reason: Option<String>,
-    #[serde(default, rename = "transactTime")]
-    pub transact_time: Option<String>,
     #[serde(default, rename = "tradeId")]
     pub trade_id: Option<String>,
+    /// Whether this side took liquidity.
     #[serde(default)]
     pub aggressor: Option<bool>,
     #[serde(default, rename = "commissionNotionalCollected")]
     pub commission_notional_collected: Option<Money>,
+    #[serde(default, rename = "transactTime")]
+    pub transact_time: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+/// `positionSubscription` on the private stream: one holding before and after
+/// a change (`None` before the first trade in a market).
+#[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
+pub struct PositionChange {
+    #[serde(default, rename = "beforePosition")]
+    pub before_position: Option<UsPosition>,
+    #[serde(default, rename = "afterPosition")]
+    pub after_position: Option<UsPosition>,
+    /// e.g. `LEDGER_ENTRY_TYPE_ORDER_EXECUTION`.
+    #[serde(default, rename = "entryType")]
+    pub entry_type: Option<String>,
+    #[serde(default, rename = "tradeId")]
+    pub trade_id: Option<String>,
+    #[serde(default, rename = "updateTime")]
+    pub update_time: Option<String>,
 }
 
 /// Body of `POST /v1/orders/batched` (1 to 20 orders).
 ///
 /// Not atomic: the documented request has no such flag, and each order's
-/// outcome arrives on the private order stream, not in the reply. Before 0.11
-/// this type sent `atomic: true`, which the gateway does not document.
+/// outcome arrives on the private order stream, not in the reply.
 #[derive(Debug, Clone, Serialize)]
 pub struct BatchedOrderRequest {
     pub orders: Vec<PlaceOrderRequest>,
@@ -510,36 +578,142 @@ pub struct BatchedOrderResponse {
     pub created_order_ids: Vec<String>,
 }
 
+/// Reply to `GET /v1/portfolio/positions`: one page of holdings, keyed by
+/// market slug. Shaped from captured responses (2026-12-15,
+/// `tests/fixtures/positions_long_and_short.json`).
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct PortfolioPositionsResponse {
+    /// Holdings by market slug.
     #[serde(default)]
     pub positions: std::collections::HashMap<String, UsPosition>,
-    #[serde(default)]
+    /// Cursor for the next page; empty on the last one.
+    #[serde(default, rename = "nextCursor")]
     pub next_cursor: String,
     #[serde(default)]
     pub eof: bool,
-    #[serde(default, rename = "availablePositions")]
-    pub available_positions: Vec<UsPosition>,
 }
 
+/// One holding in a market.
+///
+/// The venue keeps a single YES book per market, so a holding is one signed
+/// quantity: positive is YES (long), negative is NO (short). Read from
+/// `netPositionDecimal`, falling back to `netPosition`; one of them is
+/// required, so a holding whose size cannot be read is an error, never a zero.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "RawUsPosition")]
+#[non_exhaustive]
 pub struct UsPosition {
+    /// Signed contracts: positive long (YES), negative short (NO).
+    pub net_position: f64,
+    /// Total cost of the holding.
+    pub cost: Option<Money>,
+    /// Average entry price in the held outcome's own terms: a NO holding's
+    /// price is the NO price (unlike order prices, which are always YES).
+    pub avg_px: Option<Money>,
+    /// Realized profit or loss.
+    pub realized: Option<Money>,
+    /// Current value of the holding.
+    pub cash_value: Option<Money>,
+    /// Contracts available to sell, signed like `net_position`.
+    pub qty_available: Option<f64>,
+    pub expired: bool,
+    pub update_time: Option<String>,
+    /// The venue's id, of the form `{account}:LONG|SHORT:{slug}`.
+    pub position_id: Option<String>,
+    /// `marketMetadata`: slug, title, outcome, event.
+    pub market_metadata: Option<serde_json::Value>,
+}
+
+impl UsPosition {
+    /// Which outcome is held, or `None` for a flat position.
+    pub fn outcome_side(&self) -> Option<OutcomeSide> {
+        if self.net_position > 0.0 {
+            Some(OutcomeSide::Yes)
+        } else if self.net_position < 0.0 {
+            Some(OutcomeSide::No)
+        } else {
+            None
+        }
+    }
+
+    /// Contracts held, whichever outcome.
+    pub fn contracts(&self) -> f64 {
+        self.net_position.abs()
+    }
+
+    /// The market's slug from `marketMetadata`, when sent.
+    pub fn market_slug(&self) -> Option<&str> {
+        self.market_metadata.as_ref()?.get("slug")?.as_str()
+    }
+}
+
+#[derive(Deserialize)]
+struct RawUsPosition {
+    #[serde(
+        default,
+        rename = "netPositionDecimal",
+        deserialize_with = "optional_number"
+    )]
+    net_position_decimal: Option<f64>,
+    #[serde(default, rename = "netPosition", deserialize_with = "optional_number")]
+    net_position: Option<f64>,
     #[serde(default)]
-    pub symbol: String,
+    cost: Option<Money>,
+    #[serde(default, rename = "avgPx")]
+    avg_px: Option<Money>,
     #[serde(default)]
-    pub quantity: i64,
-    #[serde(default, rename = "avgEntryPrice")]
-    pub avg_entry_price: String,
-    #[serde(default, rename = "unrealizedPnl")]
-    pub unrealized_pnl: Option<String>,
+    realized: Option<Money>,
+    #[serde(default, rename = "cashValue")]
+    cash_value: Option<Money>,
+    #[serde(
+        default,
+        rename = "qtyAvailableDecimal",
+        deserialize_with = "optional_number"
+    )]
+    qty_available_decimal: Option<f64>,
+    #[serde(default, rename = "qtyAvailable", deserialize_with = "optional_number")]
+    qty_available: Option<f64>,
+    #[serde(default)]
+    expired: bool,
+    #[serde(default, rename = "updateTime")]
+    update_time: Option<String>,
+    #[serde(default, rename = "positionId")]
+    position_id: Option<String>,
+    #[serde(default, rename = "marketMetadata")]
+    market_metadata: Option<serde_json::Value>,
+}
+
+impl TryFrom<RawUsPosition> for UsPosition {
+    type Error = String;
+    fn try_from(raw: RawUsPosition) -> Result<Self, Self::Error> {
+        let net_position = raw
+            .net_position_decimal
+            .or(raw.net_position)
+            .ok_or("position has neither netPositionDecimal nor netPosition")?;
+        Ok(Self {
+            net_position,
+            cost: raw.cost,
+            avg_px: raw.avg_px,
+            realized: raw.realized,
+            cash_value: raw.cash_value,
+            qty_available: raw.qty_available_decimal.or(raw.qty_available),
+            expired: raw.expired,
+            update_time: raw.update_time,
+            position_id: raw.position_id,
+            market_metadata: raw.market_metadata,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PortfolioActivitiesResponse {
     #[serde(default)]
     pub activities: Vec<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, rename = "nextCursor")]
     pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub eof: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -575,7 +749,8 @@ pub struct UserBalance {
 }
 
 /// Body of `POST /v1/order/{id}/cancel`. The documented field is the order's
-/// market slug; the live gateway also accepts an empty body.
+/// market slug, which is how the live gateway was exercised (2026-12-15). The
+/// API documents the field as optional.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct CancelOrderParams {
     #[serde(rename = "marketSlug", skip_serializing_if = "Option::is_none")]
@@ -729,10 +904,13 @@ pub struct OpenOrder {
     /// Market identifier. Combine with [`Self::outcome_side`] to name a leg.
     #[serde(default, rename = "marketSlug")]
     pub market_slug: String,
+    /// Direction on the market's YES book: a NO buy ([`OrderIntent::BuyShort`])
+    /// reports `Sell`. For the order's own direction read `intent` or `action`.
     #[serde(default)]
     pub side: Option<OrderSideDirection>,
     #[serde(default, rename = "outcomeSide")]
     pub outcome_side: Option<OutcomeSide>,
+    /// Limit price, on the YES side for NO orders too.
     #[serde(default)]
     pub price: Option<Money>,
     /// Original order quantity, in contracts.
@@ -812,8 +990,7 @@ impl OrderState {
 /// 2026-12-15; see `tests/fixtures/order_retrieve_*.json`). The gateway states
 /// zero quantities explicitly, so the quantities and the state are required
 /// rather than defaulted: a reply missing them is an error, never an order that
-/// reads as unfilled. That default is what made the pre-0.11 `retrieve` report
-/// traded orders as untouched.
+/// reads as unfilled.
 #[derive(Debug, Clone, Deserialize)]
 #[non_exhaustive]
 pub struct Order {
@@ -829,6 +1006,8 @@ pub struct Order {
     /// Remaining unfilled quantity; zero once the order is done.
     #[serde(rename = "leavesQuantity")]
     pub leaves_quantity: f64,
+    /// Direction on the market's YES book: a NO buy ([`OrderIntent::BuyShort`])
+    /// reports `Sell`. For the order's own direction read `intent` or `action`.
     #[serde(default)]
     pub side: Option<OrderSideDirection>,
     #[serde(default)]
@@ -837,6 +1016,7 @@ pub struct Order {
     pub outcome_side: Option<OutcomeSide>,
     #[serde(default)]
     pub action: Option<OrderAction>,
+    /// Limit price, on the YES side for NO orders too.
     #[serde(default)]
     pub price: Option<Money>,
     /// Average fill price; `"0.0000"` before any fill.

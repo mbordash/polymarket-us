@@ -806,6 +806,38 @@ pub enum StreamControlEvent {
     Error(String),
 }
 
+impl StreamDataEvent {
+    /// The execution report carried by an order update
+    /// (`orderSubscriptionUpdate.execution`): the event, the fill if any, and
+    /// the order as of the event. `None` for any other event; `Some(Err)` when
+    /// an order update's report could not be read.
+    pub fn order_execution(&self) -> Option<Result<crate::types::Execution, serde_json::Error>> {
+        match self {
+            Self::OrderUpdate(payload) => payload
+                .get("execution")
+                .map(|execution| serde_json::from_value(execution.clone())),
+            _ => None,
+        }
+    }
+
+    /// The holding before and after a position change (`positionSubscription`).
+    /// `None` for a position message that describes no change (a snapshot, for
+    /// one), so it never reads as "no position before or after".
+    pub fn position_change(
+        &self,
+    ) -> Option<Result<crate::types::PositionChange, serde_json::Error>> {
+        match self {
+            Self::PositionUpdate(payload)
+                if payload.get("beforePosition").is_some()
+                    || payload.get("afterPosition").is_some() =>
+            {
+                Some(serde_json::from_value(payload.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl StreamMessage {
     pub fn control(request_id: Option<String>, event: StreamControlEvent) -> Self {
         Self {
@@ -1134,13 +1166,17 @@ fn parse_stream_message(json: Value) -> Option<StreamMessage> {
 
             let kind = match event_type.as_str() {
                 // --- Order events ---
-                "order_snapshot" | "orderSnapshot" => {
+                "order_snapshot" | "orderSnapshot" | "orderSubscriptionSnapshot" => {
                     StreamMessageKind::Data(StreamDataEvent::OrderSnapshot(payload))
                 }
-                "order" | "orders" | "order_update" | "order_updates" | "orderUpdate"
-                | "user_order" | "fill" => {
-                    StreamMessageKind::Data(StreamDataEvent::OrderUpdate(payload))
-                }
+                "order"
+                | "orders"
+                | "order_update"
+                | "order_updates"
+                | "orderUpdate"
+                | "orderSubscriptionUpdate"
+                | "user_order"
+                | "fill" => StreamMessageKind::Data(StreamDataEvent::OrderUpdate(payload)),
                 // --- Market events ---
                 "market_data" | "marketData" => {
                     StreamMessageKind::Data(StreamDataEvent::MarketData(payload))
@@ -1156,15 +1192,27 @@ fn parse_stream_message(json: Value) -> Option<StreamMessage> {
                 "position_snapshot" | "positionSnapshot" => {
                     StreamMessageKind::Data(StreamDataEvent::PositionSnapshot(payload))
                 }
-                "position" | "positions" | "position_update" | "positionUpdate" => {
+                "position"
+                | "positions"
+                | "position_update"
+                | "positionUpdate"
+                | "positionSubscription" => {
                     StreamMessageKind::Data(StreamDataEvent::PositionUpdate(payload))
                 }
                 // --- Balance events ---
-                "balance_snapshot" | "balanceSnapshot" | "account_balance_snapshot" => {
+                "balance_snapshot"
+                | "balanceSnapshot"
+                | "account_balance_snapshot"
+                | "accountBalancesSnapshot" => {
                     StreamMessageKind::Data(StreamDataEvent::BalanceSnapshot(payload))
                 }
-                "balance" | "balances" | "balance_update" | "balanceUpdate" | "account_balance"
-                | "accountBalance" => {
+                "balance"
+                | "balances"
+                | "balance_update"
+                | "balanceUpdate"
+                | "account_balance"
+                | "accountBalance"
+                | "accountBalancesUpdate" => {
                     StreamMessageKind::Data(StreamDataEvent::BalanceUpdate(payload))
                 }
                 // --- Keepalive ---
@@ -1211,6 +1259,20 @@ fn extract_request_id(map: &Map<String, Value>) -> Option<String> {
 /// rather than by the word "data".
 const PAYLOAD_KEYS: &[&str] = &["data", "payload", "body", "message", "result"];
 
+/// Content keys the live gateway sends, captured 2026-12-15 (private stream)
+/// and 2026-10-02 (market stream).
+const VENUE_CONTENT_KEYS: &[&str] = &[
+    "orderSubscriptionSnapshot",
+    "orderSubscriptionUpdate",
+    "positionSubscription",
+    "accountBalancesSnapshot",
+    "accountBalancesUpdate",
+    "marketData",
+    "marketDataLite",
+    "trade",
+    "heartbeat",
+];
+
 /// The single key that isn't envelope metadata, if there is exactly one. This
 /// is what identifies a frame shaped like `{"requestId": "x", "trade": {...}}`.
 fn sole_content_key(map: &Map<String, Value>) -> Option<&String> {
@@ -1226,6 +1288,15 @@ fn extract_event_type(map: &Map<String, Value>) -> String {
         if let Some(value) = map.get(key).and_then(Value::as_str) {
             return normalize_event_type(value);
         }
+    }
+
+    // The venue's own content keys name the event more precisely than the
+    // subscription type: an ORDER subscription carries both
+    // `orderSubscriptionSnapshot` and `orderSubscriptionUpdate`.
+    if let Some(key) =
+        sole_content_key(map).filter(|key| VENUE_CONTENT_KEYS.contains(&key.as_str()))
+    {
+        return key.clone();
     }
 
     if let Some(value) = map.get("subscriptionType").and_then(Value::as_str) {
@@ -1642,5 +1713,120 @@ mod tests {
             ),
             "wss://custom.example/socket"
         );
+    }
+}
+
+/// Private-stream messages captured from the live gateway on 2026-12-15
+/// (`tests/fixtures/stream_*.json`), through the real classifier.
+#[cfg(test)]
+mod private_stream_capture_tests {
+    use super::*;
+    use crate::types::{ExecutionType, OrderIntent, OrderState};
+
+    fn parse(json: &str) -> StreamMessage {
+        parse_stream_message(serde_json::from_str(json).unwrap()).unwrap()
+    }
+
+    fn execution(json: &str) -> crate::types::Execution {
+        match parse(json).kind {
+            StreamMessageKind::Data(event) => {
+                event.order_execution().expect("an order update").unwrap()
+            }
+            other => panic!("not data: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn order_updates_classify_and_carry_the_order() {
+        let new = execution(include_str!("../tests/fixtures/stream_order_new.json"));
+        assert_eq!(new.execution_type, ExecutionType::New);
+        assert!(!new.execution_type.is_fill());
+        assert_eq!(new.order.state, OrderState::New);
+        assert_eq!(new.last_shares, Some(0.0));
+
+        let canceled = execution(include_str!("../tests/fixtures/stream_order_canceled.json"));
+        assert_eq!(canceled.execution_type, ExecutionType::Canceled);
+        assert_eq!(canceled.order.leaves_quantity, 0.0);
+    }
+
+    #[test]
+    fn a_fill_can_be_fractional_and_reports_the_order_as_of_the_fill() {
+        let part = execution(include_str!(
+            "../tests/fixtures/stream_order_partial_fill.json"
+        ));
+        assert_eq!(part.execution_type, ExecutionType::PartialFill);
+        assert!(part.execution_type.is_fill());
+        assert_eq!(part.last_shares, Some(0.1));
+        assert_eq!(
+            (part.order.cum_quantity, part.order.leaves_quantity),
+            (0.1, 0.9)
+        );
+        assert_eq!(part.aggressor, Some(true));
+
+        let rest = execution(include_str!("../tests/fixtures/stream_order_fill.json"));
+        assert_eq!(rest.execution_type, ExecutionType::Fill);
+        assert_eq!(rest.last_shares, Some(0.9));
+        assert_eq!(rest.order.state, OrderState::Filled);
+        assert_eq!(rest.order.leaves_quantity, 0.0);
+    }
+
+    #[test]
+    fn a_no_fill_is_priced_on_the_yes_side() {
+        let fill = execution(include_str!(
+            "../tests/fixtures/stream_order_fill_short.json"
+        ));
+        assert_eq!(fill.order.intent, Some(OrderIntent::BuyShort));
+        assert_eq!(fill.last_px.unwrap().value, "0.9700"); // NO cost was $0.03
+        assert_eq!(
+            fill.order.side,
+            Some(crate::types::OrderSideDirection::Sell)
+        );
+        assert_eq!(fill.order.action, Some(crate::types::OrderAction::Buy));
+    }
+
+    #[test]
+    fn position_changes_classify_and_parse() {
+        let opened = match parse(include_str!(
+            "../tests/fixtures/stream_position_short_opened.json"
+        ))
+        .kind
+        {
+            StreamMessageKind::Data(event) => event.position_change().unwrap().unwrap(),
+            other => panic!("not data: {other:?}"),
+        };
+        assert!(opened.before_position.is_none());
+        assert_eq!(opened.after_position.unwrap().net_position, -1.0);
+
+        let closed = match parse(include_str!(
+            "../tests/fixtures/stream_position_long_closed.json"
+        ))
+        .kind
+        {
+            StreamMessageKind::Data(event) => event.position_change().unwrap().unwrap(),
+            other => panic!("not data: {other:?}"),
+        };
+        assert_eq!(closed.before_position.unwrap().net_position, 1.0);
+        let after = closed.after_position.unwrap();
+        assert_eq!(after.net_position, 0.0);
+        assert_eq!(after.outcome_side(), None);
+
+        // A position message without a before or after is no change.
+        let snapshot = parse(
+            r#"{"requestId":"r","subscriptionType":"SUBSCRIPTION_TYPE_POSITION","positionSubscriptionSnapshot":{"positions":{}}}"#,
+        );
+        if let StreamMessageKind::Data(event) = snapshot.kind {
+            assert!(event.position_change().is_none());
+        }
+    }
+
+    #[test]
+    fn an_order_snapshot_is_not_an_update() {
+        let msg = parse(
+            r#"{"requestId":"r","subscriptionType":"SUBSCRIPTION_TYPE_ORDER","orderSubscriptionSnapshot":{"orders":[],"eof":true}}"#,
+        );
+        assert!(matches!(
+            msg.kind,
+            StreamMessageKind::Data(StreamDataEvent::OrderSnapshot(_))
+        ));
     }
 }

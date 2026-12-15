@@ -29,13 +29,45 @@ async fn main() -> Result<(), PolymarketUsError> {
 
     while let Some(message) = stream.next().await {
         match message.kind {
-            StreamMessageKind::Data(StreamDataEvent::OrderSnapshot(payload))
-            | StreamMessageKind::Data(StreamDataEvent::OrderUpdate(payload)) => {
-                println!("order: {payload}");
+            StreamMessageKind::Data(event @ StreamDataEvent::OrderUpdate(_)) => {
+                match event.order_execution() {
+                    Some(Ok(execution)) if execution.execution_type.is_fill() => println!(
+                        "fill: {} {} @ {} (YES price), order {:?} {}/{}",
+                        execution.order.market_slug,
+                        execution.last_shares.unwrap_or(0.0),
+                        execution
+                            .last_px
+                            .as_ref()
+                            .map(|m| m.value.as_str())
+                            .unwrap_or("-"),
+                        execution.order.state,
+                        execution.order.cum_quantity,
+                        execution.order.quantity,
+                    ),
+                    Some(Ok(execution)) => println!(
+                        "order {}: {:?} -> {:?}",
+                        execution.order.id, execution.execution_type, execution.order.state
+                    ),
+                    Some(Err(err)) => eprintln!("unreadable order update: {err}"),
+                    None => {}
+                }
             }
-            StreamMessageKind::Data(StreamDataEvent::PositionSnapshot(payload))
-            | StreamMessageKind::Data(StreamDataEvent::PositionUpdate(payload)) => {
-                println!("position: {payload}");
+            StreamMessageKind::Data(StreamDataEvent::OrderSnapshot(payload)) => {
+                println!("open orders: {payload}");
+            }
+            StreamMessageKind::Data(event @ StreamDataEvent::PositionUpdate(_)) => {
+                match event.position_change() {
+                    Some(Ok(change)) => println!(
+                        "position: {:?} -> {:?}",
+                        change.before_position.map(|p| p.net_position),
+                        change.after_position.map(|p| p.net_position),
+                    ),
+                    Some(Err(err)) => eprintln!("unreadable position update: {err}"),
+                    None => {}
+                }
+            }
+            StreamMessageKind::Data(StreamDataEvent::PositionSnapshot(payload)) => {
+                println!("positions: {payload}");
             }
             StreamMessageKind::Data(StreamDataEvent::BalanceSnapshot(payload))
             | StreamMessageKind::Data(StreamDataEvent::BalanceUpdate(payload)) => {

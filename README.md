@@ -38,34 +38,76 @@ so no OpenSSL installation is needed. Root certificates come from the platform
 verifier, which means the trust store the rest of the machine already uses — no
 bundled root set to go stale.
 
+## What is new in 0.12
+
+Positions, the private order stream and order prices, matched to the live
+gateway (captured 2026-12-15; the responses are the fixtures in
+`tests/fixtures/positions_*.json` and `tests/fixtures/stream_*.json`).
+
+**Positions.** `UsPosition` carries one signed quantity, `net_position`
+(positive is YES, negative is NO), read from `netPositionDecimal`, plus
+`avg_px`, `cost`, `realized`, `cash_value`, `qty_available`, `expired` and
+`position_id`. `outcome_side()` and `contracts()` read the sign and size. A
+holding without a size is an error rather than a zero.
+`PortfolioPositionsResponse` reads `nextCursor`; `available_positions` is
+removed (deprecated by the API).
+
+```rust
+for (slug, p) in &client.portfolio().positions().await?.positions {
+    println!("{slug}: {} {:?} @ {:?}", p.contracts(), p.outcome_side(), p.avg_px);
+}
+```
+
+**Private stream.** Order updates are typed: `StreamDataEvent::order_execution()`
+returns an `Execution` with its `ExecutionType` (`New`, `PartialFill`, `Fill`,
+`Canceled`, ...), `last_shares`, `last_px` and the full `Order` as of the event.
+`position_change()` returns a `PositionChange` (`before_position`,
+`after_position`). Fills can be fractional. The venue's own message names
+(`orderSubscriptionUpdate`, `orderSubscriptionSnapshot`, `positionSubscription`,
+`accountBalances…`) are classified by name, so a snapshot and an update on one
+subscription land on different variants.
+
+```rust
+if let Some(Ok(execution)) = event.order_execution() {
+    if execution.execution_type.is_fill() {
+        println!("{} filled at {:?}", execution.last_shares.unwrap_or(0.0), execution.last_px);
+    }
+}
+```
+
+**Prices are on the YES side.** The venue keeps one YES book per market, so an
+order's price is always the YES price, NO orders included: to buy NO at $0.40,
+send `0.60` with `OrderIntent::BuyShort`. Order records, `last_px` and the
+book report YES prices the same way; a NO buy shows `side: Sell` (it sells
+YES), so read `intent` or `action` for an order's own direction. A position's
+`avg_px` is the exception: it is in the held outcome's terms.
+
+Breaking: the `UsPosition` fields, `Execution` (now typed, with a required
+`order`), and `PortfolioPositionsResponse::available_positions`.
+
 ## What is new in 0.11
 
-**Before this release no order could be placed through the SDK.** The order
-request sent `symbol`, `outcomeSide: "LONG"`, `post_only` and `expires_at`; the
-gateway reads `marketSlug`, `intent` (or `outcomeSide: "OUTCOME_SIDE_YES"` with
-`action`), `participateDontInitiate` and `goodTillTime`, and refused every order
-with `Market not found`. The acknowledgement type was wrong too: it required an
-`order_id` the gateway never sends, so once the request was fixed, an order the
-exchange had accepted would have come back as a parse error.
-
-Every order request and reply type is now built from the documented schema. The
-ones marked "live" below were checked against the real API on 2026-12-15 (an
+The order endpoints now follow the documented Polymarket US schema: orders are
+addressed by `marketSlug`, the side travels as a single `intent`, and every
+request and reply type matches the API reference. This changes the order types,
+so it is a breaking release; the table below lists what to update. The calls
+marked "live" were checked against the real API on 2026-12-15 (an
 order placed resting, read back and canceled; an order placed and filled, read
 back; a preview), and their captured responses are the test fixtures in
 `tests/fixtures/order_*.json`.
 
 | Call | Change |
 |---|---|
-| `create` (live) | `PlaceOrderRequest { market_slug, intent, order_type, price, quantity: f64, tif, post_only, good_till_time, synchronous_execution }`; `PlaceOrderRequest::limit(..)` builds one. Reply: `PlaceOrderResponse { id, executions, pending }`. |
-| `place` | Now posts to `/v1/orders` like `create` (it used `/v1/trading/orders`, which the retail API does not document). Deprecated. |
+| `create` (live) | `PlaceOrderRequest { market_slug, intent, order_type, price, quantity: f64, tif, post_only, good_till_time, synchronous_execution }`; `PlaceOrderRequest::limit(..)` builds one. Reply: `PlaceOrderResponse { id, executions, pending }`; `executions` is raw JSON, read typed with `parsed_executions()`. |
+| `place` | Posts to `/v1/orders`, the same as `create`. Deprecated in favor of `create`. |
 | `retrieve` (live) | Returns `Order` (state, `quantity`, `cum_quantity`, `leaves_quantity`, `avg_px`, fees) instead of the place-order reply. Its quantities and state are required: a reply missing them is an error, never an order that reads as unfilled. |
-| `cancel` (live) | `CancelOrderParams { market_slug }`; it sent a `quantity` field the API does not have. |
+| `cancel` (live) | `CancelOrderParams { market_slug }`. |
 | `cancel_all` | `CancelAllOrdersParams { slugs }`; reply `canceled_order_ids`. |
-| `place_batch` | **Not atomic.** The `atomic` flag is gone (the API has none); the reply is `created_order_ids`, and each order's outcome arrives on the private order stream. |
+| `place_batch` | `BatchedOrderRequest { orders }` (no `atomic` field); reply `created_order_ids`. Batches are not atomic: each order's outcome arrives on the private order stream. |
 | `modify` | Every field optional, plus `tif`, `post_only`, `good_till_time`; `quantity` is `f64`. |
 | `preview` (live) | Body wraps the order: `PreviewOrderRequest { request }`; reply `order`. |
 | `close_position` | `ClosePositionRequest { market_slug, synchronous_execution }` (it closes the whole position; there is no quantity). Returns `PlaceOrderResponse`. |
-| `cancel_trading` | Removed: it called an undocumented route. |
+| `cancel_trading` | Removed; use `cancel`. |
 
 ```rust
 use polymarket_us::{types::PlaceOrderRequest, OrderAction, OrderIntent, OrderSide, TimeInForce};
@@ -389,8 +431,11 @@ for balance in balances.balances {
 Holdings and activity history (authenticated).
 
 ```rust
-// Get positions
+// Get positions: one signed quantity per market, positive YES, negative NO
 let positions = client.portfolio().positions().await?;
+for (slug, p) in &positions.positions {
+    println!("{slug}: {} {:?}", p.contracts(), p.outcome_side());
+}
 
 // Get activity with pagination
 let query = [("limit", "50")];

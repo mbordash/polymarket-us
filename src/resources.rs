@@ -180,10 +180,7 @@ impl<'a> OrdersClient<'a> {
             .await
     }
 
-    /// Same as [`Self::create`].
-    ///
-    /// Before 0.11 this posted to `/v1/trading/orders`, a route the retail API
-    /// does not document; it now posts to `/v1/orders` like `create`.
+    /// Same as [`Self::create`]: posts to `/v1/orders`.
     #[deprecated(since = "0.11.0", note = "use `create`, the documented route")]
     pub async fn place(
         &self,
@@ -786,17 +783,36 @@ mod tests {
     }
 
     #[test]
-    fn us_position_deserializes() {
-        let json = r#"{
-            "symbol": "BTC-USD",
-            "quantity": 100,
-            "avgEntryPrice": "0.50",
-            "unrealizedPnl": "25.00"
-        }"#;
-        let position: types::UsPosition = serde_json::from_str(json).expect("should deserialize");
-        assert_eq!(position.symbol, "BTC-USD");
-        assert_eq!(position.quantity, 100);
-        assert_eq!(position.avg_entry_price, "0.50");
+    fn us_position_deserializes_long_and_short() {
+        let page: types::PortfolioPositionsResponse = serde_json::from_str(include_str!(
+            "../tests/fixtures/positions_long_and_short.json"
+        ))
+        .expect("should deserialize");
+        assert!(page.eof);
+        let long = &page.positions["cpc-btc-above-wk-2026-12-18-53000"];
+        assert_eq!(long.net_position, 2.0);
+        assert_eq!(long.outcome_side(), Some(types::OutcomeSide::Yes));
+        assert_eq!(long.avg_px.as_ref().unwrap().value, "0.0200");
+        let short = &page.positions["cpc-btc-above-wk-2026-12-18-25000"];
+        assert_eq!(short.net_position, -1.0);
+        assert_eq!(short.contracts(), 1.0);
+        assert_eq!(short.outcome_side(), Some(types::OutcomeSide::No));
+        // A NO holding's average price is in NO terms.
+        assert_eq!(short.avg_px.as_ref().unwrap().value, "0.0300");
+        assert_eq!(
+            short.market_slug(),
+            Some("cpc-btc-above-wk-2026-12-18-25000")
+        );
+        assert!(short.position_id.as_deref().unwrap().contains(":SHORT:"));
+    }
+
+    #[test]
+    fn a_position_without_a_size_is_an_error_not_zero() {
+        let err =
+            serde_json::from_str::<types::UsPosition>(r#"{"cost":{"value":"1","currency":"USD"}}"#);
+        assert!(err.is_err());
+        let p: types::UsPosition = serde_json::from_str(r#"{"netPosition":"-3"}"#).unwrap();
+        assert_eq!(p.net_position, -3.0);
     }
 
     #[test]

@@ -39,9 +39,16 @@ async fn main() -> Result<(), PolymarketUsError> {
     let positions = client.portfolio().positions().await?;
     println!("{} open positions", positions.positions.len());
     for (symbol, position) in positions.positions.iter().take(10) {
+        // Positive is YES (long), negative is NO (short).
         println!(
-            "  {symbol}: qty {} @ {}",
-            position.quantity, position.avg_entry_price
+            "  {symbol}: {} {:?} @ {}",
+            position.contracts(),
+            position.outcome_side(),
+            position
+                .avg_px
+                .as_ref()
+                .map(|m| m.value.as_str())
+                .unwrap_or("-"),
         );
     }
 
