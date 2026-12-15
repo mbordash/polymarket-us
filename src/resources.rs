@@ -165,7 +165,12 @@ impl<'a> OrdersClient<'a> {
         Self { client }
     }
 
-    /// Create a new order
+    /// Create an order (`POST /v1/orders`).
+    ///
+    /// The reply carries the order id, not its fills: read those with
+    /// [`Self::retrieve`], from the private order stream, or from
+    /// `executions` when the request set `synchronous_execution`. Never
+    /// retried: a POST that timed out may still have placed the order.
     pub async fn create(
         &self,
         body: &types::PlaceOrderRequest,
@@ -175,23 +180,23 @@ impl<'a> OrdersClient<'a> {
             .await
     }
 
-    /// Place an order (alternative endpoint)
+    /// Same as [`Self::create`].
+    ///
+    /// Before 0.11 this posted to `/v1/trading/orders`, a route the retail API
+    /// does not document; it now posts to `/v1/orders` like `create`.
+    #[deprecated(since = "0.11.0", note = "use `create`, the documented route")]
     pub async fn place(
         &self,
         body: &types::PlaceOrderRequest,
     ) -> Result<types::PlaceOrderResponse, PolymarketUsError> {
-        self.client
-            .internal_request(
-                Method::POST,
-                "/v1/trading/orders",
-                None::<&()>,
-                Some(body),
-                true,
-            )
-            .await
+        self.create(body).await
     }
 
-    /// Place multiple orders atomically
+    /// Place up to 20 orders in one call (`POST /v1/orders/batched`).
+    ///
+    /// Not atomic: one order may be placed while another is rejected, and each
+    /// order's outcome arrives on the private order stream rather than in the
+    /// reply, which lists only the created ids.
     pub async fn place_batch(
         &self,
         body: &types::BatchedOrderRequest,
@@ -217,20 +222,19 @@ impl<'a> OrdersClient<'a> {
             .await
     }
 
-    /// Get order by ID
-    pub async fn retrieve(
-        &self,
-        order_id: &str,
-    ) -> Result<types::PlaceOrderResponse, PolymarketUsError> {
-        self.client
-            .internal_request::<(), (), types::PlaceOrderResponse>(
+    /// One order by id (`GET /v1/order/{id}`), with its state and fills.
+    pub async fn retrieve(&self, order_id: &str) -> Result<types::Order, PolymarketUsError> {
+        let wrapped: types::GetOrderResponse = self
+            .client
+            .internal_request::<(), (), types::GetOrderResponse>(
                 Method::GET,
                 &format!("/v1/order/{order_id}"),
                 None,
                 None,
                 true,
             )
-            .await
+            .await?;
+        Ok(wrapped.order)
     }
 
     /// Cancel an order
@@ -250,22 +254,6 @@ impl<'a> OrdersClient<'a> {
             )
             .await?;
         Ok(())
-    }
-
-    /// Cancel order by trading endpoint
-    pub async fn cancel_trading(
-        &self,
-        order_id: &str,
-    ) -> Result<types::CancelOrderResponse, PolymarketUsError> {
-        self.client
-            .internal_request::<(), (), types::CancelOrderResponse>(
-                Method::DELETE,
-                &format!("/v1/trading/orders/{order_id}"),
-                None,
-                None,
-                true,
-            )
-            .await
     }
 
     /// Cancel all open orders
@@ -319,11 +307,11 @@ impl<'a> OrdersClient<'a> {
             .await
     }
 
-    /// Close a position
+    /// Sell every contract held in a market (`POST /v1/order/close-position`).
     pub async fn close_position(
         &self,
         body: &types::ClosePositionRequest,
-    ) -> Result<types::ClosePositionResponse, PolymarketUsError> {
+    ) -> Result<types::PlaceOrderResponse, PolymarketUsError> {
         self.client
             .internal_request(
                 Method::POST,
@@ -532,60 +520,30 @@ mod tests {
     }
 
     #[test]
-    fn place_order_request_serializes() {
-        let req = types::PlaceOrderRequest {
-            symbol: "BTC-USD".to_string(),
-            action: types::OrderAction::Buy,
-            outcome_side: types::OrderSide::Long,
-            order_type: types::OrderType::Limit,
-            price: types::Money {
-                value: "0.50".to_string(),
-                currency: "USD".to_string(),
-            },
-            quantity: 100,
-            tif: types::TimeInForce::GoodTillCancel,
-            client_order_id: Some("test-123".to_string()),
-            post_only: false,
-            expires_at: None,
-        };
-
-        let json = serde_json::to_string(&req).expect("should serialize");
-        assert!(json.contains("BTC-USD"));
-        assert!(json.contains("ORDER_ACTION_BUY"));
-        assert!(json.contains("0.50"));
-    }
-
-    #[test]
-    fn batched_order_request_serializes() {
+    fn batched_order_request_serializes_without_an_atomic_flag() {
         let req = types::BatchedOrderRequest {
-            orders: vec![types::PlaceOrderRequest {
-                symbol: "BTC-USD".to_string(),
-                action: types::OrderAction::Buy,
-                outcome_side: types::OrderSide::Long,
-                order_type: types::OrderType::Limit,
-                price: types::Money {
-                    value: "0.50".to_string(),
-                    currency: "USD".to_string(),
-                },
-                quantity: 100,
-                tif: types::TimeInForce::GoodTillCancel,
-                client_order_id: None,
-                post_only: false,
-                expires_at: None,
-            }],
-            atomic: true,
+            orders: vec![types::PlaceOrderRequest::limit(
+                "btc-market",
+                types::OrderIntent::BuyLong,
+                "0.50",
+                100.0,
+                types::TimeInForce::GoodTillCancel,
+            )],
         };
-
-        let json = serde_json::to_string(&req).expect("should serialize");
-        assert!(json.contains("atomic"));
-        assert!(json.contains("BTC-USD"));
+        let v = serde_json::to_value(&req).expect("should serialize");
+        assert_eq!(v["orders"][0]["marketSlug"], "btc-market");
+        assert!(v.get("atomic").is_none());
     }
 
     #[test]
     fn cancel_order_params_serializes() {
-        let params = types::CancelOrderParams { quantity: Some(50) };
+        let params = types::CancelOrderParams {
+            market_slug: Some("btc-market".to_string()),
+        };
         let json = serde_json::to_string(&params).expect("should serialize");
-        assert!(json.contains("50"));
+        assert_eq!(json, r#"{"marketSlug":"btc-market"}"#);
+        let empty = serde_json::to_string(&types::CancelOrderParams::default()).unwrap();
+        assert_eq!(empty, "{}");
     }
 
     // ========================================================================
@@ -667,47 +625,39 @@ mod tests {
     }
 
     #[test]
-    fn preview_order_request_serializes() {
+    fn preview_order_request_wraps_the_order_as_request() {
         let req = types::PreviewOrderRequest {
-            symbol: "BTC-USD".to_string(),
-            action: types::OrderAction::Sell,
-            outcome_side: types::OrderSide::Short,
-            order_type: types::OrderType::Limit,
-            price: types::Money {
-                value: "0.75".to_string(),
-                currency: "USD".to_string(),
-            },
-            quantity: 50,
+            request: types::PlaceOrderRequest::limit(
+                "btc-market",
+                types::OrderIntent::SellShort,
+                "0.75",
+                50.0,
+                types::TimeInForce::GoodTillCancel,
+            ),
         };
-
-        let json = serde_json::to_string(&req).expect("should serialize");
-        assert!(json.contains("ORDER_ACTION_SELL"));
-        assert!(json.contains("0.75"));
+        let v = serde_json::to_value(&req).expect("should serialize");
+        assert_eq!(v["request"]["intent"], "ORDER_INTENT_SELL_SHORT");
+        assert_eq!(v["request"]["price"]["value"], "0.75");
     }
 
     #[test]
-    fn close_position_request_serializes() {
+    fn close_position_request_names_only_the_market() {
         let req = types::ClosePositionRequest {
-            symbol: "BTC-USD".to_string(),
-            quantity: 100,
+            market_slug: "btc-market".to_string(),
+            synchronous_execution: false,
         };
         let json = serde_json::to_string(&req).expect("should serialize");
-        assert!(json.contains("BTC-USD"));
-        assert!(json.contains("100"));
+        assert_eq!(json, r#"{"marketSlug":"btc-market"}"#);
     }
 
     #[test]
-    fn modify_order_request_serializes() {
+    fn modify_order_request_sends_only_what_changes() {
         let req = types::ModifyOrderRequest {
-            price: types::Money {
-                value: "0.60".to_string(),
-                currency: "USD".to_string(),
-            },
-            quantity: 200,
+            quantity: Some(200.0),
+            ..Default::default()
         };
         let json = serde_json::to_string(&req).expect("should serialize");
-        assert!(json.contains("0.60"));
-        assert!(json.contains("200"));
+        assert_eq!(json, r#"{"quantity":200.0}"#);
     }
 
     /// Captured from the gateway on 2026-10-02, not hand-written.
@@ -829,10 +779,10 @@ mod tests {
     #[test]
     fn cancel_all_orders_params_serializes() {
         let params = types::CancelAllOrdersParams {
-            symbol: Some("BTC-USD".to_string()),
+            slugs: vec!["btc-market".to_string()],
         };
         let json = serde_json::to_string(&params).expect("should serialize");
-        assert!(json.contains("BTC-USD"));
+        assert_eq!(json, r#"{"slugs":["btc-market"]}"#);
     }
 
     #[test]

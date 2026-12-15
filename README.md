@@ -38,6 +38,55 @@ so no OpenSSL installation is needed. Root certificates come from the platform
 verifier, which means the trust store the rest of the machine already uses — no
 bundled root set to go stale.
 
+## What is new in 0.11
+
+**Before this release no order could be placed through the SDK.** The order
+request sent `symbol`, `outcomeSide: "LONG"`, `post_only` and `expires_at`; the
+gateway reads `marketSlug`, `intent` (or `outcomeSide: "OUTCOME_SIDE_YES"` with
+`action`), `participateDontInitiate` and `goodTillTime`, and refused every order
+with `Market not found`. The acknowledgement type was wrong too: it required an
+`order_id` the gateway never sends, so once the request was fixed, an order the
+exchange had accepted would have come back as a parse error.
+
+Every order request and reply type is now built from the documented schema. The
+ones marked "live" below were checked against the real API on 2026-12-15 (an
+order placed resting, read back and canceled; an order placed and filled, read
+back; a preview), and their captured responses are the test fixtures in
+`tests/fixtures/order_*.json`.
+
+| Call | Change |
+|---|---|
+| `create` (live) | `PlaceOrderRequest { market_slug, intent, order_type, price, quantity: f64, tif, post_only, good_till_time, synchronous_execution }`; `PlaceOrderRequest::limit(..)` builds one. Reply: `PlaceOrderResponse { id, executions, pending }`. |
+| `place` | Now posts to `/v1/orders` like `create` (it used `/v1/trading/orders`, which the retail API does not document). Deprecated. |
+| `retrieve` (live) | Returns `Order` (state, `quantity`, `cum_quantity`, `leaves_quantity`, `avg_px`, fees) instead of the place-order reply. Its quantities and state are required: a reply missing them is an error, never an order that reads as unfilled. |
+| `cancel` (live) | `CancelOrderParams { market_slug }`; it sent a `quantity` field the API does not have. |
+| `cancel_all` | `CancelAllOrdersParams { slugs }`; reply `canceled_order_ids`. |
+| `place_batch` | **Not atomic.** The `atomic` flag is gone (the API has none); the reply is `created_order_ids`, and each order's outcome arrives on the private order stream. |
+| `modify` | Every field optional, plus `tif`, `post_only`, `good_till_time`; `quantity` is `f64`. |
+| `preview` (live) | Body wraps the order: `PreviewOrderRequest { request }`; reply `order`. |
+| `close_position` | `ClosePositionRequest { market_slug, synchronous_execution }` (it closes the whole position; there is no quantity). Returns `PlaceOrderResponse`. |
+| `cancel_trading` | Removed: it called an undocumented route. |
+
+```rust
+use polymarket_us::{types::PlaceOrderRequest, OrderAction, OrderIntent, OrderSide, TimeInForce};
+
+let req = PlaceOrderRequest::limit(
+    "cpc-btc-above-wk-2026-12-18-53000",
+    OrderIntent::new(OrderAction::Buy, OrderSide::Long),   // ORDER_INTENT_BUY_LONG
+    "0.02",
+    1.0,
+    TimeInForce::GoodTillCancel,
+);
+let ack = client.orders().create(&req).await?;
+let order = client.orders().retrieve(&ack.id).await?;
+if order.state.is_live() { /* still working */ }
+println!("{} of {} filled", order.cum_quantity, order.quantity);
+```
+
+The reply to `create` carries no fill quantity. Read fills with `retrieve`, from
+the private order stream, or from `executions` with `synchronous_execution` set
+(documented; not yet exercised live by this crate).
+
 ## What is new in 0.10
 
 **`bbo()` and `order_book()` returned an empty book on every call before this
@@ -277,24 +326,22 @@ Complete order lifecycle management. All operations are authenticated.
 ```rust
 use polymarket_us::types;
 
-let order_req = types::PlaceOrderRequest {
-    symbol: "BTC-USD".to_string(),
-    action: types::OrderAction::Buy,
-    outcome_side: types::OrderSide::Long,
-    order_type: types::OrderType::Limit,
-    price: types::Money { value: "0.50".to_string(), currency: "USD".to_string() },
-    quantity: 100,
-    tif: types::TimeInForce::GoodTillCancel,
-    client_order_id: Some("my-order-1".to_string()),
-    post_only: false,
-    expires_at: None,
-};
+let order_req = types::PlaceOrderRequest::limit(
+    "cpc-btc-above-wk-2026-12-18-53000",
+    polymarket_us::OrderIntent::BuyLong,
+    "0.50",
+    100.0,
+    types::TimeInForce::GoodTillCancel,
+);
 
-// Place order
-let order = client.orders().create(&order_req).await?;
+// Place order: the reply is the order id
+let ack = client.orders().create(&order_req).await?;
 
-// Get open orders. Each entry carries the market, side, price and quantities —
-// see the migration note below if you are coming from 0.6 or 0.7.
+// One order, with its state and fills
+let order = client.orders().retrieve(&ack.id).await?;
+println!("{:?}: {} of {} filled", order.state, order.cum_quantity, order.quantity);
+
+// Get open orders. Each entry carries the market, side, price and quantities.
 let open = client.orders().open(None::<&()>).await?;
 for order in &open.orders {
     println!(
@@ -307,15 +354,20 @@ for order in &open.orders {
     );
 }
 
-// Modify, cancel, preview
-client.orders().modify(&order.order_id, &modify_req).await?;
-client.orders().cancel(&order.order_id, &types::CancelOrderParams { quantity: None }).await?;
-let estimate = client.orders().preview(&preview_req).await?;
+// Modify (send only what changes), cancel, preview
+client.orders().modify(&ack.id, &types::ModifyOrderRequest {
+    price: Some(types::Money { value: "0.48".into(), currency: "USD".into() }),
+    ..Default::default()
+}).await?;
+client.orders().cancel(&ack.id, &types::CancelOrderParams {
+    market_slug: Some(order.market_slug.clone()),
+}).await?;
+let preview = client.orders().preview(&types::PreviewOrderRequest { request: order_req.clone() }).await?;
 
-// Close position
+// Close position: sells every contract held in the market
 client.orders().close_position(&types::ClosePositionRequest {
-    symbol: "BTC-USD".to_string(),
-    quantity: 50,
+    market_slug: "cpc-btc-above-wk-2026-12-18-53000".to_string(),
+    synchronous_execution: false,
 }).await?;
 ```
 
@@ -558,13 +610,12 @@ the subscription that produced it.
 
 **Orders** (`client.orders()`):
 - `create(req)` — Create order
-- `place(req)` — Place order (alternative endpoint)
-- `place_batch(req)` — Place multiple orders atomically
+- `place(req)` — Deprecated alias of `create`
+- `place_batch(req)` — Place up to 20 orders (not atomic)
 - `open(q)` — Get open orders
-- `retrieve(id)` — Get order by ID
+- `retrieve(id)` — Get one order, with its state and fills
 - `cancel(id, params)` — Cancel order
-- `cancel_trading(id)` — Cancel via trading endpoint
-- `cancel_all(params)` — Cancel all orders
+- `cancel_all(params)` — Cancel all orders, or those in the given markets
 - `modify(id, req)` — Modify open order
 - `preview(req)` — Preview order estimate
 - `close_position(req)` — Close position
@@ -671,7 +722,7 @@ let order = client.place_order(&req).await?;
 // Use instead
 let markets = client.markets().list().await?;
 let balances = client.account().balances().await?;
-let order = client.orders().place(&req).await?;
+let order = client.orders().create(&req).await?;
 ```
 
 The general rule: `client.<resource>_<verb>()` becomes `client.<resource>().<verb>()`.

@@ -102,4 +102,6 @@ pub use stream::{
     PrivateSubscription, ReconnectConfig, StreamConnectConfig, StreamControlEvent, StreamDataEvent,
     StreamEndpoint, StreamMessage, StreamMessageKind, Subscription, SubscriptionType,
 };
-pub use types::{MarketStatus, OrderAction, OrderSide, OrderType, TimeInForce};
+pub use types::{
+    MarketStatus, Order, OrderAction, OrderIntent, OrderSide, OrderState, OrderType, TimeInForce,
+};

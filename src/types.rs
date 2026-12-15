@@ -349,23 +349,73 @@ pub struct MarketSide {
     pub extra: std::collections::HashMap<String, serde_json::Value>,
 }
 
+/// Body of `POST /v1/orders` (the documented `CreateOrderRequest`).
+///
+/// Before 0.11 this sent `symbol`, `outcomeSide: "LONG"`, `post_only` and
+/// `expires_at`, none of which the gateway reads: every order was refused with
+/// `Market not found`. The wire form here was checked against the live API on
+/// 2026-12-15 (an order placed, read back and canceled).
+///
+/// The side travels as a single [`OrderIntent`], which names both the action
+/// and the outcome; [`OrderIntent::new`] builds one from the two halves.
 #[derive(Debug, Clone, Serialize)]
 pub struct PlaceOrderRequest {
-    pub symbol: String,
-    pub action: OrderAction,
-    #[serde(rename = "outcomeSide")]
-    pub outcome_side: OrderSide,
+    /// The market's slug.
+    #[serde(rename = "marketSlug")]
+    pub market_slug: String,
+    pub intent: OrderIntent,
     #[serde(rename = "type")]
     pub order_type: OrderType,
+    /// Limit price per contract.
     pub price: Money,
-    pub quantity: u64,
+    /// Contracts. Fractional only on markets whose minimum trade size is below 1.
+    pub quantity: f64,
     pub tif: TimeInForce,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_order_id: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// Maker-only: the gateway rejects the order if it would match on arrival.
+    /// Sent as `participateDontInitiate`.
+    #[serde(
+        rename = "participateDontInitiate",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub post_only: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<u64>,
+    /// Expiry for [`TimeInForce::GoodTillDate`]. Sent as `goodTillTime`; the
+    /// documented type is a string, without a stated format.
+    #[serde(rename = "goodTillTime", skip_serializing_if = "Option::is_none")]
+    pub good_till_time: Option<String>,
+    /// Ask the gateway to wait for the order's first executions and return them
+    /// in [`PlaceOrderResponse::executions`]. Documented, not yet exercised
+    /// against the live API by this crate.
+    #[serde(
+        rename = "synchronousExecution",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub synchronous_execution: bool,
+}
+
+impl PlaceOrderRequest {
+    /// A limit order with no optional flags set.
+    pub fn limit(
+        market_slug: impl Into<String>,
+        intent: OrderIntent,
+        price: impl Into<String>,
+        quantity: f64,
+        tif: TimeInForce,
+    ) -> Self {
+        Self {
+            market_slug: market_slug.into(),
+            intent,
+            order_type: OrderType::Limit,
+            price: Money {
+                value: price.into(),
+                currency: "USD".to_string(),
+            },
+            quantity,
+            tif,
+            post_only: false,
+            good_till_time: None,
+            synchronous_execution: false,
+        }
+    }
 }
 
 /// A monetary amount: a decimal string plus its currency.
@@ -385,40 +435,79 @@ pub struct Money {
     pub currency: String,
 }
 
+/// Reply to `POST /v1/orders` and `POST /v1/order/close-position`.
+///
+/// The live reply is `{"id": "...", "executions": [], "pending": false}`. It
+/// carries no fill quantity: an order's fills are read from
+/// [`OrdersClient::retrieve`](crate::resources::OrdersClient::retrieve), from
+/// the private order stream, or from `executions` when the request set
+/// `synchronous_execution`.
+///
+/// Before 0.11 this type required an `order_id` field the gateway never sends,
+/// so a reply to an order the exchange had accepted failed to parse, and its
+/// `filled_quantity` defaulted to zero.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct PlaceOrderResponse {
-    pub order_id: String,
+    /// Exchange-assigned order id. Required: an acknowledgement without one is
+    /// an error, never an empty id.
+    pub id: String,
+    /// The order's executions so far; empty unless `synchronous_execution` was set.
     #[serde(default)]
-    pub client_order_id: Option<String>,
+    pub executions: Vec<Execution>,
+    /// Sent by the live gateway, not in the documented schema.
     #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub filled_quantity: u64,
-    #[serde(default)]
-    pub remaining_quantity: u64,
-    #[serde(default)]
-    pub created_at: String,
+    pub pending: Option<bool>,
 }
 
+/// One execution report, as documented (`Execution`). Not yet observed live by
+/// this crate, so every field is optional and enums are kept as strings.
+#[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
+pub struct Execution {
+    #[serde(default)]
+    pub id: String,
+    /// The order as of this execution.
+    #[serde(default)]
+    pub order: Option<serde_json::Value>,
+    /// Contracts filled by this execution, as a decimal string.
+    #[serde(default, rename = "lastShares")]
+    pub last_shares: Option<String>,
+    #[serde(default, rename = "lastPx")]
+    pub last_px: Option<Money>,
+    /// `EXECUTION_TYPE_*`, e.g. `EXECUTION_TYPE_FILL`.
+    #[serde(default, rename = "type")]
+    pub execution_type: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default, rename = "orderRejectReason")]
+    pub order_reject_reason: Option<String>,
+    #[serde(default, rename = "transactTime")]
+    pub transact_time: Option<String>,
+    #[serde(default, rename = "tradeId")]
+    pub trade_id: Option<String>,
+    #[serde(default)]
+    pub aggressor: Option<bool>,
+    #[serde(default, rename = "commissionNotionalCollected")]
+    pub commission_notional_collected: Option<Money>,
+}
+
+/// Body of `POST /v1/orders/batched` (1 to 20 orders).
+///
+/// Not atomic: the documented request has no such flag, and each order's
+/// outcome arrives on the private order stream, not in the reply. Before 0.11
+/// this type sent `atomic: true`, which the gateway does not document.
 #[derive(Debug, Clone, Serialize)]
 pub struct BatchedOrderRequest {
     pub orders: Vec<PlaceOrderRequest>,
-    pub atomic: bool,
 }
 
+/// Reply to `POST /v1/orders/batched`: the created ids, in request order.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct BatchedOrderResponse {
-    #[serde(default)]
-    pub orders: Vec<PlaceOrderResponse>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CancelOrderResponse {
-    pub order_id: String,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub cancelled_at: Option<String>,
+    #[serde(default, rename = "createdOrderIds")]
+    pub created_order_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -485,60 +574,78 @@ pub struct UserBalance {
     pub balance_reservation: Option<f64>,
 }
 
+/// Body of `POST /v1/order/{id}/cancel`. The documented field is the order's
+/// market slug; the live gateway also accepts an empty body.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct CancelOrderParams {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub quantity: Option<u64>,
+    #[serde(rename = "marketSlug", skip_serializing_if = "Option::is_none")]
+    pub market_slug: Option<String>,
 }
 
+/// Body of `POST /v1/orders/open/cancel`. Empty `slugs` cancels every open order.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct CancelAllOrdersParams {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub symbol: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub slugs: Vec<String>,
 }
 
+/// Reply to `POST /v1/orders/open/cancel`: ids accepted for asynchronous
+/// cancellation. If the call errors, some cancellations may still have been
+/// accepted: read the open orders again rather than assume none were.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct CancelAllOrdersResponse {
-    #[serde(default)]
-    pub cancelled: Vec<String>,
+    #[serde(default, rename = "canceledOrderIds")]
+    pub canceled_order_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Body of `POST /v1/order/{id}/modify`. Every field is optional; send only
+/// what changes.
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct ModifyOrderRequest {
-    pub price: Money,
-    pub quantity: u64,
+    #[serde(rename = "marketSlug", skip_serializing_if = "Option::is_none")]
+    pub market_slug: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price: Option<Money>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tif: Option<TimeInForce>,
+    #[serde(
+        rename = "participateDontInitiate",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub post_only: Option<bool>,
+    #[serde(rename = "goodTillTime", skip_serializing_if = "Option::is_none")]
+    pub good_till_time: Option<String>,
 }
 
+/// Body of `POST /v1/order/preview`: the order to price, wrapped as `request`.
 #[derive(Debug, Clone, Serialize)]
 pub struct PreviewOrderRequest {
-    pub symbol: String,
-    pub action: OrderAction,
-    #[serde(rename = "outcomeSide")]
-    pub outcome_side: OrderSide,
-    #[serde(rename = "type")]
-    pub order_type: OrderType,
-    pub price: Money,
-    pub quantity: u64,
+    pub request: PlaceOrderRequest,
 }
 
+/// Reply to `POST /v1/order/preview`: the order with the gateway's calculated
+/// values. Kept as raw JSON until a live preview has been captured.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct PreviewOrderResponse {
     #[serde(default)]
-    pub estimate: serde_json::Value,
+    pub order: serde_json::Value,
 }
 
+/// Body of `POST /v1/order/close-position`. Sells every contract held in the
+/// market; there is no side, quantity or price.
 #[derive(Debug, Clone, Serialize)]
 pub struct ClosePositionRequest {
-    pub symbol: String,
-    pub quantity: u64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ClosePositionResponse {
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub order_id: Option<String>,
+    #[serde(rename = "marketSlug")]
+    pub market_slug: String,
+    #[serde(
+        rename = "synchronousExecution",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub synchronous_execution: bool,
 }
 
 /// Direction of an open order, as reported on its `side` field.
@@ -586,6 +693,20 @@ pub enum OrderIntent {
     SellShort,
     #[serde(other)]
     Unknown,
+}
+
+impl OrderIntent {
+    /// The intent for an action on one outcome: buying [`OrderSide::Long`] is
+    /// [`OrderIntent::BuyLong`], selling [`OrderSide::Short`] is
+    /// [`OrderIntent::SellShort`], and so on.
+    pub fn new(action: OrderAction, side: OrderSide) -> Self {
+        match (action, side) {
+            (OrderAction::Buy, OrderSide::Long) => Self::BuyLong,
+            (OrderAction::Sell, OrderSide::Long) => Self::SellLong,
+            (OrderAction::Buy, OrderSide::Short) => Self::BuyShort,
+            (OrderAction::Sell, OrderSide::Short) => Self::SellShort,
+        }
+    }
 }
 
 /// One resting order, as returned by `GET /v1/orders/open`.
@@ -641,6 +762,106 @@ pub struct OpenOrder {
 pub struct GetOpenOrdersResponse {
     #[serde(default)]
     pub orders: Vec<OpenOrder>,
+}
+
+/// An order's lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum OrderState {
+    #[serde(rename = "ORDER_STATE_NEW")]
+    New,
+    #[serde(rename = "ORDER_STATE_PARTIALLY_FILLED")]
+    PartiallyFilled,
+    #[serde(rename = "ORDER_STATE_FILLED")]
+    Filled,
+    #[serde(rename = "ORDER_STATE_CANCELED")]
+    Canceled,
+    #[serde(rename = "ORDER_STATE_REPLACED")]
+    Replaced,
+    #[serde(rename = "ORDER_STATE_REJECTED")]
+    Rejected,
+    #[serde(rename = "ORDER_STATE_EXPIRED")]
+    Expired,
+    #[serde(rename = "ORDER_STATE_PENDING_NEW")]
+    PendingNew,
+    #[serde(rename = "ORDER_STATE_PENDING_REPLACE")]
+    PendingReplace,
+    #[serde(rename = "ORDER_STATE_PENDING_CANCEL")]
+    PendingCancel,
+    #[serde(rename = "ORDER_STATE_PENDING_RISK")]
+    PendingRisk,
+    /// A state this crate does not know yet.
+    #[serde(other)]
+    Unknown,
+}
+
+impl OrderState {
+    /// Whether the order can still trade. `Unknown` counts as live: a caller
+    /// that releases an order it cannot classify may release one still working.
+    pub fn is_live(self) -> bool {
+        !matches!(
+            self,
+            Self::Filled | Self::Canceled | Self::Replaced | Self::Rejected | Self::Expired
+        )
+    }
+}
+
+/// One order, as returned by `GET /v1/order/{id}`.
+///
+/// Shaped from captured responses (a resting, a canceled and a filled order,
+/// 2026-12-15; see `tests/fixtures/order_retrieve_*.json`). The gateway states
+/// zero quantities explicitly, so the quantities and the state are required
+/// rather than defaulted: a reply missing them is an error, never an order that
+/// reads as unfilled. That default is what made the pre-0.11 `retrieve` report
+/// traded orders as untouched.
+#[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
+pub struct Order {
+    pub id: String,
+    #[serde(rename = "marketSlug")]
+    pub market_slug: String,
+    pub state: OrderState,
+    /// Original quantity, in contracts.
+    pub quantity: f64,
+    /// Cumulative filled quantity.
+    #[serde(rename = "cumQuantity")]
+    pub cum_quantity: f64,
+    /// Remaining unfilled quantity; zero once the order is done.
+    #[serde(rename = "leavesQuantity")]
+    pub leaves_quantity: f64,
+    #[serde(default)]
+    pub side: Option<OrderSideDirection>,
+    #[serde(default)]
+    pub intent: Option<OrderIntent>,
+    #[serde(default, rename = "outcomeSide")]
+    pub outcome_side: Option<OutcomeSide>,
+    #[serde(default)]
+    pub action: Option<OrderAction>,
+    #[serde(default)]
+    pub price: Option<Money>,
+    /// Average fill price; `"0.0000"` before any fill.
+    #[serde(default, rename = "avgPx")]
+    pub avg_px: Option<Money>,
+    #[serde(default)]
+    pub tif: Option<TimeInForce>,
+    #[serde(default, rename = "goodTillTime")]
+    pub good_till_time: Option<String>,
+    /// Fees charged on this order so far.
+    #[serde(default, rename = "commissionNotionalTotalCollected")]
+    pub commission_notional_total_collected: Option<Money>,
+    #[serde(default, rename = "createTime")]
+    pub create_time: Option<String>,
+    #[serde(default, rename = "lastTransactTime")]
+    pub last_transact_time: Option<String>,
+    /// Everything else the gateway sends (`marketMetadata`, `principal`, ...).
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
+}
+
+/// Wrapper of `GET /v1/order/{id}`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct GetOrderResponse {
+    pub order: Order,
 }
 
 // Events
@@ -1035,5 +1256,179 @@ mod open_order_tests {
         let parsed: GetOpenOrdersResponse =
             serde_json::from_str(r#"{"orders":[]}"#).expect("empty parses");
         assert!(parsed.orders.is_empty());
+    }
+}
+
+/// Order wire shapes, checked against responses captured from the live API
+/// on 2026-12-15 (`tests/fixtures/order_*.json`).
+#[cfg(test)]
+mod order_wire_tests {
+    use super::*;
+
+    const RESTING: &str = include_str!("../tests/fixtures/order_retrieve_resting.json");
+    const CANCELED: &str = include_str!("../tests/fixtures/order_retrieve_canceled.json");
+    const FILLED: &str = include_str!("../tests/fixtures/order_retrieve_filled.json");
+
+    fn order(json: &str) -> Order {
+        serde_json::from_str::<GetOrderResponse>(json)
+            .unwrap()
+            .order
+    }
+
+    #[test]
+    fn a_limit_order_serializes_to_the_body_the_gateway_accepted() {
+        // The body that placed order EB04ESTG16T5, field for field.
+        let req = PlaceOrderRequest::limit(
+            "cpc-btc-above-wk-2026-12-18-53000",
+            OrderIntent::new(OrderAction::Buy, OrderSide::Long),
+            "0.02",
+            1.0,
+            TimeInForce::GoodTillCancel,
+        );
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            serde_json::json!({
+                "marketSlug": "cpc-btc-above-wk-2026-12-18-53000",
+                "intent": "ORDER_INTENT_BUY_LONG",
+                "type": "ORDER_TYPE_LIMIT",
+                "price": {"value": "0.02", "currency": "USD"},
+                "quantity": 1.0,
+                "tif": "TIME_IN_FORCE_GOOD_TILL_CANCEL",
+            })
+        );
+    }
+
+    #[test]
+    fn optional_order_flags_use_the_documented_names() {
+        let mut req = PlaceOrderRequest::limit(
+            "m",
+            OrderIntent::BuyShort,
+            "0.40",
+            2.0,
+            TimeInForce::GoodTillDate,
+        );
+        req.post_only = true;
+        req.good_till_time = Some("2026-12-18T22:00:00Z".into());
+        req.synchronous_execution = true;
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["participateDontInitiate"], true);
+        assert_eq!(v["goodTillTime"], "2026-12-18T22:00:00Z");
+        assert_eq!(v["synchronousExecution"], true);
+        for stale in ["symbol", "post_only", "expires_at", "outcomeSide", "action"] {
+            assert!(v.get(stale).is_none(), "{stale} must not be sent");
+        }
+    }
+
+    #[test]
+    fn intent_combines_action_and_outcome() {
+        use OrderAction::*;
+        use OrderSide::*;
+        assert_eq!(OrderIntent::new(Buy, Long), OrderIntent::BuyLong);
+        assert_eq!(OrderIntent::new(Sell, Long), OrderIntent::SellLong);
+        assert_eq!(OrderIntent::new(Buy, Short), OrderIntent::BuyShort);
+        assert_eq!(OrderIntent::new(Sell, Short), OrderIntent::SellShort);
+    }
+
+    #[test]
+    fn the_create_acknowledgement_parses_with_its_id() {
+        let ack: PlaceOrderResponse = serde_json::from_str(include_str!(
+            "../tests/fixtures/order_create_ack_filled.json"
+        ))
+        .unwrap();
+        assert_eq!(ack.id, "EB04ESTG16T5");
+        assert!(ack.executions.is_empty());
+        assert_eq!(ack.pending, Some(false));
+        // An acknowledgement without an id is an error, not an empty id.
+        assert!(serde_json::from_str::<PlaceOrderResponse>(r#"{"executions":[]}"#).is_err());
+    }
+
+    #[test]
+    fn a_resting_order_reads_as_new_and_unfilled() {
+        let o = order(RESTING);
+        assert_eq!(o.id, "EB04AX5G16TR");
+        assert_eq!(o.market_slug, "cpc-btc-above-wk-2026-12-18-46000");
+        assert_eq!(o.state, OrderState::New);
+        assert!(o.state.is_live());
+        assert_eq!(
+            (o.quantity, o.cum_quantity, o.leaves_quantity),
+            (1.0, 0.0, 1.0)
+        );
+        assert_eq!(o.intent, Some(OrderIntent::BuyLong));
+        assert_eq!(o.outcome_side, Some(OutcomeSide::Yes));
+        assert_eq!(o.side, Some(OrderSideDirection::Buy));
+        assert_eq!(o.price.unwrap().value, "0.01");
+        assert!(o.extra.contains_key("marketMetadata"));
+    }
+
+    #[test]
+    fn a_canceled_order_has_nothing_left_and_is_not_live() {
+        let o = order(CANCELED);
+        assert_eq!(o.state, OrderState::Canceled);
+        assert!(!o.state.is_live());
+        assert_eq!((o.cum_quantity, o.leaves_quantity), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_filled_order_reports_its_fill_and_price() {
+        let o = order(FILLED);
+        assert_eq!(o.state, OrderState::Filled);
+        assert!(!o.state.is_live());
+        assert_eq!(
+            (o.quantity, o.cum_quantity, o.leaves_quantity),
+            (1.0, 1.0, 0.0)
+        );
+        assert_eq!(o.avg_px.unwrap().value, "0.0200");
+        assert_eq!(
+            o.commission_notional_total_collected.unwrap().value,
+            "0.0000"
+        );
+    }
+
+    #[test]
+    fn a_missing_fill_quantity_is_an_error_not_zero() {
+        let mut v: serde_json::Value = serde_json::from_str(FILLED).unwrap();
+        v["order"].as_object_mut().unwrap().remove("cumQuantity");
+        assert!(serde_json::from_value::<GetOrderResponse>(v).is_err());
+    }
+
+    #[test]
+    fn an_unknown_state_parses_and_counts_as_live() {
+        let mut v: serde_json::Value = serde_json::from_str(RESTING).unwrap();
+        v["order"]["state"] = "ORDER_STATE_SOMETHING_NEW".into();
+        let o = serde_json::from_value::<GetOrderResponse>(v).unwrap().order;
+        assert_eq!(o.state, OrderState::Unknown);
+        assert!(o.state.is_live());
+    }
+
+    #[test]
+    fn cancel_and_batch_bodies_use_the_documented_names() {
+        let cancel = CancelOrderParams {
+            market_slug: Some("m".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&cancel).unwrap(),
+            serde_json::json!({"marketSlug": "m"})
+        );
+        assert_eq!(
+            serde_json::to_value(CancelAllOrdersParams::default()).unwrap(),
+            serde_json::json!({})
+        );
+        let all: CancelAllOrdersResponse =
+            serde_json::from_str(r#"{"canceledOrderIds":["a","b"]}"#).unwrap();
+        assert_eq!(all.canceled_order_ids, ["a", "b"]);
+        let batch: BatchedOrderResponse =
+            serde_json::from_str(r#"{"createdOrderIds":["x","y"]}"#).unwrap();
+        assert_eq!(batch.created_order_ids, ["x", "y"]);
+        let modify = ModifyOrderRequest {
+            price: Some(Money {
+                value: "0.3".into(),
+                currency: "USD".into(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&modify).unwrap(),
+            serde_json::json!({"price": {"value": "0.3", "currency": "USD"}})
+        );
     }
 }
