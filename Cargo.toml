@@ -1,6 +1,6 @@
 [package]
 name = "polymarket-us"
-version = "0.10.4"
+version = "0.10.5"
 edition = "2021"
 rust-version = "1.86"
 # Resolver v3 is MSRV-aware: it prefers dependency versions whose own
@@ -39,8 +39,12 @@ reqwest = { version = "0.13.4", default-features = false, features = [
     "charset",
     "system-proxy",
 ] }
-serde = { version = "1.0.103", features = ["derive"] }
-serde_json = "1.0.25"
+# 1.0.220 is the floor serde_json 1.0.157 (below) requires.
+serde = { version = "1.0.220", features = ["derive"] }
+# 1.0.157 fixes RUSTSEC-2026-0650: a crafted response could bypass the nesting
+# limit and overflow the stack while parsing into `Value`, which this SDK does
+# with every server reply.
+serde_json = "1.0.157"
 thiserror = "2.0.7"
 tokio = { version = "1.29", features = ["macros", "net", "rt", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
